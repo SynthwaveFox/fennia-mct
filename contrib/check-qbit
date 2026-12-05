@@ -48,10 +48,10 @@ jstr() { sed -n "s/.*\"$1\" *: *\"\([^\"]*\)\".*/\1/p"; }
 # ---------------------------------------------------------------- PIA
 pf=""
 if command -v piactl >/dev/null 2>&1; then
-    state=$(piactl get connectionstate 2>/dev/null)
+    state=$(timeout 10 piactl get connectionstate 2>/dev/null)
     [ "$state" = "Connected" ] || alert "PIA is ${state:-not responding}"
 
-    pf=$(piactl get portforward 2>/dev/null)
+    pf=$(timeout 10 piactl get portforward 2>/dev/null)
     case "$pf" in
         [0-9]*)      ;;                                  # a real port
         Attempting)  warn "PIA still requesting a port forward" ;;

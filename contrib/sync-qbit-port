@@ -49,7 +49,7 @@ fails=$(cat "$STATE/pf-fails" 2>/dev/null || echo 0)
 last_reconnect=$(cat "$STATE/pf-reconnect" 2>/dev/null || echo 0)
 
 # ---------------------------------------------------------------- PIA's port
-pf=$(piactl get portforward 2>/dev/null)
+pf=$(timeout 10 piactl get portforward 2>/dev/null)
 case "$pf" in
     [0-9]*)
         echo 0 > "$STATE/pf-fails"
@@ -63,9 +63,9 @@ case "$pf" in
             log "reconnecting PIA to request a new forward"
             echo "$now" > "$STATE/pf-reconnect"
             echo 0 > "$STATE/pf-fails"
-            piactl disconnect >/dev/null 2>&1
+            timeout 20 piactl disconnect >/dev/null 2>&1
             sleep 5
-            piactl connect >/dev/null 2>&1
+            timeout 30 piactl connect >/dev/null 2>&1
         fi
         exit 0
         ;;
