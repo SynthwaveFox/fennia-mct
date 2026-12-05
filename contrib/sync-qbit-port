@@ -1,0 +1,107 @@
+#!/bin/sh
+# Keep qBittorrent's listen port equal to PIA's forwarded port, and nudge PIA
+# when the forward dies.
+#
+# PIA grants a forwarded port at connect time and then has to keep refreshing
+# the binding. When that refresh fails the port is gone for good on that
+# session — the only way to get one back is to reconnect. This watches for
+# both cases: a rotated port gets pushed into qBittorrent, a dead forward
+# triggers a reconnect (after FAIL_BEFORE_RECONNECT consecutive failures, and
+# at most once per RECONNECT_COOLDOWN seconds so it can't flap).
+#
+# Install on foxbox, next to check-qbit (it reuses /etc/mct/qbit.env):
+#   install -Dm755 sync-qbit-port /usr/local/bin/sync-qbit-port
+#   systemctl enable --now qbit-port-sync.timer     # see the unit below
+#
+# Run it by hand once to see what it would do:
+#   /usr/local/bin/sync-qbit-port -v
+set -u
+
+FAIL_BEFORE_RECONNECT=${FAIL_BEFORE_RECONNECT:-3}
+RECONNECT_COOLDOWN=${RECONNECT_COOLDOWN:-900}
+STATE=${STATE:-/var/lib/mct}
+VERBOSE=0
+[ "${1:-}" = "-v" ] && VERBOSE=1
+
+log() { [ "$VERBOSE" = 1 ] && echo "$*"; logger -t qbit-port-sync "$*" 2>/dev/null; return 0; }
+
+# Same literal KEY=VALUE parse as check-qbit — never source it.
+CONF=/etc/mct/qbit.env
+if [ -r "$CONF" ]; then
+    while IFS='=' read -r k v || [ -n "$k" ]; do
+        v=${v%
+}
+        case "$k" in
+            QBIT_URL)  QBIT_URL=$v ;;
+            QBIT_USER) QBIT_USER=$v ;;
+            QBIT_PASS) QBIT_PASS=$v ;;
+        esac
+    done < "$CONF"
+fi
+QBIT_URL="${QBIT_URL:-http://127.0.0.1:8080}"
+
+mkdir -p "$STATE" 2>/dev/null
+COOKIE=$(mktemp) || exit 0
+trap 'rm -f "$COOKIE"' EXIT
+
+now=$(date +%s)
+fails=$(cat "$STATE/pf-fails" 2>/dev/null || echo 0)
+last_reconnect=$(cat "$STATE/pf-reconnect" 2>/dev/null || echo 0)
+
+# ---------------------------------------------------------------- PIA's port
+pf=$(piactl get portforward 2>/dev/null)
+case "$pf" in
+    [0-9]*)
+        echo 0 > "$STATE/pf-fails"
+        ;;
+    *)
+        fails=$((fails + 1))
+        echo "$fails" > "$STATE/pf-fails"
+        log "port forward unavailable ($pf) — failure $fails/$FAIL_BEFORE_RECONNECT"
+        if [ "$fails" -ge "$FAIL_BEFORE_RECONNECT" ] \
+           && [ $((now - last_reconnect)) -ge "$RECONNECT_COOLDOWN" ]; then
+            log "reconnecting PIA to request a new forward"
+            echo "$now" > "$STATE/pf-reconnect"
+            echo 0 > "$STATE/pf-fails"
+            piactl disconnect >/dev/null 2>&1
+            sleep 5
+            piactl connect >/dev/null 2>&1
+        fi
+        exit 0
+        ;;
+esac
+
+# ---------------------------------------------------------------- qBittorrent
+if [ -n "${QBIT_USER:-}" ]; then
+    login=$(curl -sS --max-time 8 -c "$COOKIE" \
+            --data-urlencode "username=$QBIT_USER" \
+            --data-urlencode "password=${QBIT_PASS:-}" \
+            "$QBIT_URL/api/v2/auth/login" 2>/dev/null)
+    case "$login" in
+        Ok.*) ;;
+        *) log "qBittorrent login failed (${login:-no response})"; exit 0 ;;
+    esac
+fi
+
+prefs=$(curl -sS --max-time 8 -b "$COOKIE" "$QBIT_URL/api/v2/app/preferences" 2>/dev/null)
+[ -n "$prefs" ] || { log "qBittorrent not answering"; exit 0; }
+lport=$(printf '%s' "$prefs" | sed -n 's/.*"listen_port" *: *\([0-9][0-9]*\).*/\1/p')
+
+if [ "$pf" = "$lport" ]; then
+    log "in sync on port $pf"
+    exit 0
+fi
+
+out=$(curl -sS --max-time 8 -b "$COOKIE" \
+      --data-urlencode "json={\"listen_port\":$pf,\"random_port\":false,\"upnp\":false}" \
+      "$QBIT_URL/api/v2/app/setPreferences" 2>&1)
+
+# confirm it actually took rather than trusting the 200
+sleep 1
+check=$(curl -sS --max-time 8 -b "$COOKIE" "$QBIT_URL/api/v2/app/preferences" 2>/dev/null \
+        | sed -n 's/.*"listen_port" *: *\([0-9][0-9]*\).*/\1/p')
+if [ "$check" = "$pf" ]; then
+    log "moved qBittorrent from port ${lport:-unset} to $pf"
+else
+    log "failed to set port $pf (still ${check:-unknown})${out:+ · $out}"
+fi

@@ -150,6 +150,43 @@ containing `$`, backticks, quotes or backslashes needs no escaping. Write it
 with an editor on the box rather than through a shell command, and no quoting
 layer can mangle it.
 
+### Keeping qBittorrent on PIA's forwarded port
+
+PIA hands out a forwarded port at connect time and has to keep refreshing the
+binding; when that refresh fails the port is gone for that session and the only
+way to get one back is to reconnect. `contrib/sync-qbit-port` handles both
+halves so you never hand-edit the port again: a rotated port is pushed into
+qBittorrent over its API, and a forward that's been dead for three consecutive
+checks triggers a reconnect (at most once per 15 minutes, so it can't flap).
+
+```bash
+install -Dm755 sync-qbit-port /usr/local/bin/sync-qbit-port
+```
+
+It reuses `/etc/mct/qbit.env`, so there's nothing else to configure. Run it
+once with `-v` to see what it would do. Then a timer every two minutes:
+
+```
+# /etc/systemd/system/qbit-port-sync.service
+[Unit]
+Description=Keep qBittorrent on PIA's forwarded port
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sync-qbit-port
+
+# /etc/systemd/system/qbit-port-sync.timer
+[Unit]
+Description=Sync qBittorrent's port every 2 minutes
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=120
+[Install]
+WantedBy=timers.target
+```
+
+Tune with `FAIL_BEFORE_RECONNECT` and `RECONNECT_COOLDOWN` in the service's
+environment. It logs to the journal under `qbit-port-sync`.
+
 ## `mct ssh`
 
 Plain ssh, but with the unit's alias, user and key resolved from the inventory:
